@@ -1,0 +1,15 @@
+.venv/
+data/
+.idea/
+docs/misc/
+__pycache__/
+.pytest_cache/
+
+# Claude Code local settings
+.claude/
+
+# Misc (planning docs, collaboration logs)
+misc/
+
+# Secrets — never commit credentials
+.env.DS_Store

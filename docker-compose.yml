@@ -1,0 +1,293 @@
+networks:
+  fraud-net:
+    driver: bridge
+
+volumes:
+  postgres-data:
+  prometheus-data:
+  grafana-data:
+  spark-checkpoints:
+
+services:
+
+  # ── Kafka Broker 1 (KRaft — controller + broker, quorum member) ──
+  kafka-1:
+    image: apache/kafka:4.0.0
+    container_name: kafka-1
+    hostname: kafka-1
+    networks: [fraud-net]
+    ports:
+      - "29092:29092"          # host-accessible listener for local tools
+    environment:
+      CLUSTER_ID: ${CLUSTER_ID}
+      KAFKA_NODE_ID: 0
+      KAFKA_PROCESS_ROLES: controller,broker
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 0@kafka-1:9093,1@kafka-2:9093,2@kafka-controller:9093
+
+      # Three listeners: internal broker, controller election, host access
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093,EXTERNAL://:29092
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka-1:9092,EXTERNAL://localhost:29092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,EXTERNAL:PLAINTEXT
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+
+      # Topic defaults
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+      KAFKA_NUM_PARTITIONS: ${KAFKA_TOPIC_PARTITIONS}
+      KAFKA_DEFAULT_REPLICATION_FACTOR: ${KAFKA_TOPIC_REPLICATION_FACTOR}
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: ${KAFKA_TOPIC_REPLICATION_FACTOR}
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: ${KAFKA_TOPIC_REPLICATION_FACTOR}
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+    healthcheck:
+      test: /opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 || exit 1
+      interval: 10s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+
+  # ── Kafka Broker 2 (KRaft — controller + broker, quorum member) ──
+  kafka-2:
+    image: apache/kafka:4.0.0
+    container_name: kafka-2
+    hostname: kafka-2
+    networks: [fraud-net]
+    ports:
+      - "29093:29093"          # second host-accessible listener
+    environment:
+      CLUSTER_ID: ${CLUSTER_ID}
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: controller,broker
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 0@kafka-1:9093,1@kafka-2:9093,2@kafka-controller:9093
+
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093,EXTERNAL://:29093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka-2:9092,EXTERNAL://localhost:29093
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,EXTERNAL:PLAINTEXT
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+      KAFKA_NUM_PARTITIONS: ${KAFKA_TOPIC_PARTITIONS}
+      KAFKA_DEFAULT_REPLICATION_FACTOR: ${KAFKA_TOPIC_REPLICATION_FACTOR}
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: ${KAFKA_TOPIC_REPLICATION_FACTOR}
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: ${KAFKA_TOPIC_REPLICATION_FACTOR}
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+    healthcheck:
+      test: /opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 || exit 1
+      interval: 10s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+
+  # ── Kafka Controller (KRaft — controller only, quorum tiebreaker) ──
+  kafka-controller:
+    image: apache/kafka:4.0.0
+    container_name: kafka-controller
+    hostname: kafka-controller
+    networks: [fraud-net]
+    environment:
+      CLUSTER_ID: ${CLUSTER_ID}
+      KAFKA_NODE_ID: 2
+      KAFKA_PROCESS_ROLES: controller
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 0@kafka-1:9093,1@kafka-2:9093,2@kafka-controller:9093
+      KAFKA_LISTENERS: CONTROLLER://:9093
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT
+    healthcheck:
+      test: /opt/kafka/bin/kafka-metadata.sh --snapshot /tmp/kraft-controller-logs/__cluster_metadata-0/00000000000000000000.log --cluster-id ${CLUSTER_ID} 2>&1 | grep -q "." || exit 0
+      interval: 10s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+
+  # ── Kafka Init — create the raw_transactions topic ─────────────
+  kafka-init:
+    image: apache/kafka:4.0.0
+    container_name: kafka-init
+    networks: [fraud-net]
+    depends_on:
+      kafka-1:
+        condition: service_healthy
+      kafka-2:
+        condition: service_healthy
+      kafka-controller:
+        condition: service_healthy
+    entrypoint: ["/bin/bash", "-c"]
+    command:
+      - |
+        echo "Creating Kafka topic ${KAFKA_TOPIC}..."
+        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka-1:9092 \
+          --create --if-not-exists \
+          --topic ${KAFKA_TOPIC} \
+          --partitions ${KAFKA_TOPIC_PARTITIONS} \
+          --replication-factor ${KAFKA_TOPIC_REPLICATION_FACTOR}
+        echo "Topic created. Verifying..."
+        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka-1:9092 --describe --topic ${KAFKA_TOPIC}
+    restart: "no"
+
+  # ── PostgreSQL ─────────────────────────────────────────────────
+  postgres:
+    image: postgres:18
+    container_name: postgres-fraud
+    networks: [fraud-net]
+    ports:
+      - "5433:5432"            # 5433 on host to avoid local PG conflicts
+    environment:
+      - POSTGRES_USER=${POSTGRES_USER}
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD}
+      - POSTGRES_DB=${POSTGRES_DB}
+    volumes:
+      - postgres-data:/var/lib/postgresql
+      - ./sql/init_tables.sql:/docker-entrypoint-initdb.d/init_tables.sql
+    healthcheck:
+      test: pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  # ── PgBouncer (JDBC connection pool) ────────────────────────────
+  pgbouncer:
+    image: edoburu/pgbouncer:v1.25.1-p0
+    container_name: pgbouncer
+    networks: [fraud-net]
+    environment:
+      - DATABASE_URL=postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
+      - POOL_MODE=transaction
+      - DEFAULT_POOL_SIZE=20
+      - MAX_CLIENT_CONN=100
+      - MAX_DB_CONNECTIONS=20
+      - AUTH_TYPE=scram-sha-256
+    ports:
+      - "6432:5432"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: pg_isready -h localhost -p 5432
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+
+  # ── Spark Master ───────────────────────────────────────────────
+  spark-master:
+    build: ./spark
+    container_name: spark-master
+    networks: [fraud-net]
+    ports:
+      - "8080:8080"            # Spark Master Web UI
+      - "7077:7077"            # Spark cluster protocol
+    command: /opt/spark/bin/spark-class org.apache.spark.deploy.master.Master
+    environment:
+      - SPARK_MASTER_HOST=spark-master
+      - SPARK_MASTER_PORT=7077
+      - SPARK_MASTER_WEBUI_PORT=8080
+      - SPARK_NO_DAEMONIZE=true
+      - POSTGRES_USER=${POSTGRES_USER}
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD}
+      - POSTGRES_DB=${POSTGRES_DB}
+      - KAFKA_BOOTSTRAP=${KAFKA_BOOTSTRAP}
+      - KAFKA_TOPIC=${KAFKA_TOPIC}
+      - MODEL_PATH=${MODEL_PATH}
+      - FEATURE_LIST_PATH=${FEATURE_LIST_PATH}
+      - PREPROCESSING_PATH=${PREPROCESSING_PATH}
+      - CHECKPOINT_DIR=${CHECKPOINT_DIR}
+      - FRAUD_THRESHOLD_APPROVE=${FRAUD_THRESHOLD_APPROVE}
+      - FRAUD_THRESHOLD_REJECT=${FRAUD_THRESHOLD_REJECT}
+      - METRICS_PORT=${METRICS_PORT}
+    volumes:
+      - ./ml/assets:/opt/spark/ml
+      - ./spark:/opt/spark/app
+      - ./spark/conf/spark-defaults.conf:/opt/spark/conf/spark-defaults.conf
+      - spark-checkpoints:/opt/spark/checkpoints
+    depends_on:
+      kafka-1:
+        condition: service_healthy
+      kafka-2:
+        condition: service_healthy
+      pgbouncer:
+        condition: service_healthy
+
+  # ── Spark Worker 1 ─────────────────────────────────────────────
+  spark-worker-1:
+    build: ./spark
+    container_name: spark-worker-1
+    networks: [fraud-net]
+    command: /opt/spark/bin/spark-class org.apache.spark.deploy.worker.Worker spark://spark-master:7077
+    environment:
+      - SPARK_WORKER_CORES=${SPARK_WORKER_CORES}
+      - SPARK_WORKER_MEMORY=${SPARK_WORKER_MEMORY}
+      - SPARK_NO_DAEMONIZE=true
+    volumes:
+      - ./ml/assets:/opt/spark/ml
+      - ./spark:/opt/spark/app
+      - ./spark/conf/spark-defaults.conf:/opt/spark/conf/spark-defaults.conf
+    depends_on:
+      - spark-master
+
+  # ── Spark Worker 2 ─────────────────────────────────────────────
+  spark-worker-2:
+    build: ./spark
+    container_name: spark-worker-2
+    networks: [fraud-net]
+    command: /opt/spark/bin/spark-class org.apache.spark.deploy.worker.Worker spark://spark-master:7077
+    environment:
+      - SPARK_WORKER_CORES=${SPARK_WORKER_CORES}
+      - SPARK_WORKER_MEMORY=${SPARK_WORKER_MEMORY}
+      - SPARK_NO_DAEMONIZE=true
+    volumes:
+      - ./ml/assets:/opt/spark/ml
+      - ./spark:/opt/spark/app
+      - ./spark/conf/spark-defaults.conf:/opt/spark/conf/spark-defaults.conf
+    depends_on:
+      - spark-master
+
+  # ── Kafka Exporter (Prometheus metrics for Kafka) ──────────────
+  kafka-exporter:
+    image: danielqsj/kafka-exporter:v1.9.0
+    container_name: kafka-exporter
+    networks: [fraud-net]
+    command:
+      - --kafka.server=kafka-1:9092
+      - --kafka.server=kafka-2:9092
+    ports:
+      - "9308:9308"
+    depends_on:
+      kafka-1:
+        condition: service_healthy
+      kafka-2:
+        condition: service_healthy
+
+  # ── Prometheus ─────────────────────────────────────────────────
+  prometheus:
+    image: prom/prometheus:v3.10.0
+    container_name: prometheus
+    networks: [fraud-net]
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus-data:/prometheus
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.retention.time=7d
+    depends_on:
+      kafka-1:
+        condition: service_healthy
+
+  # ── Grafana ────────────────────────────────────────────────────
+  grafana:
+    image: grafana/grafana:12.4.1
+    container_name: grafana
+    networks: [fraud-net]
+    ports:
+      - "3000:3000"
+    environment:
+      - GF_SECURITY_ADMIN_USER=${GF_SECURITY_ADMIN_USER}
+      - GF_SECURITY_ADMIN_PASSWORD=${GF_SECURITY_ADMIN_PASSWORD}
+      - GF_AUTH_ANONYMOUS_ENABLED=true
+      - GF_AUTH_ANONYMOUS_ORG_ROLE=Viewer
+    volumes:
+      - grafana-data:/var/lib/grafana
+      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+    depends_on:
+      - prometheus

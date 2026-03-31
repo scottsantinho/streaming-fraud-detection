@@ -1,0 +1,128 @@
+apiVersion: 1
+
+groups:
+  - orgId: 1
+    name: Pipeline Alerts
+    folder: Fraud Pipeline
+    interval: 30s
+    rules:
+
+      # Fires when Kafka consumer lag exceeds 100 messages for 30s.
+      # Demo: stop the Spark scorer while the producer is running.
+      - uid: consumer-lag-spike
+        title: Consumer Lag Spike
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange:
+              from: 300
+              to: 0
+            datasourceUid: prometheus
+            model:
+              editorMode: code
+              expr: sum(kafka_consumergroup_lag)
+              instant: false
+              refId: A
+          - refId: C
+            relativeTimeRange:
+              from: 300
+              to: 0
+            datasourceUid: __expr__
+            model:
+              type: threshold
+              expression: A
+              conditions:
+                - evaluator:
+                    type: gt
+                    params:
+                      - 100
+        noDataState: OK
+        execErrState: Error
+        for: 30s
+        annotations:
+          summary: Kafka consumer lag exceeded 100 messages for 30s
+          description: >
+            Consumer group is falling behind. Check if the Spark scorer
+            is running and healthy.
+        labels:
+          severity: warning
+
+      # Fires when the reject rate exceeds 5% of scored transactions.
+      # In normal operation the model rejects ~3.6%, so 5% signals drift.
+      - uid: fraud-rate-anomaly
+        title: Fraud Rate Anomaly
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange:
+              from: 300
+              to: 0
+            datasourceUid: prometheus
+            model:
+              editorMode: code
+              expr: fraud_scorer_fraud_rate
+              instant: false
+              refId: A
+          - refId: C
+            relativeTimeRange:
+              from: 300
+              to: 0
+            datasourceUid: __expr__
+            model:
+              type: threshold
+              expression: A
+              conditions:
+                - evaluator:
+                    type: gt
+                    params:
+                      - 0.05
+        noDataState: OK
+        execErrState: Error
+        for: 1m
+        annotations:
+          summary: Fraud rate above 5% for 1 minute
+          description: >
+            The fraction of transactions routed to rejected exceeds 5%.
+            Investigate for model drift or anomalous input data.
+        labels:
+          severity: critical
+
+      # Fires when p95 scoring latency exceeds 5 seconds.
+      # Demo: artificially slow the scorer or overload the cluster.
+      - uid: scoring-latency-high
+        title: Scoring Latency High
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange:
+              from: 300
+              to: 0
+            datasourceUid: prometheus
+            model:
+              editorMode: code
+              expr: histogram_quantile(0.95, rate(fraud_scorer_scoring_duration_seconds_bucket[5m]))
+              instant: false
+              refId: A
+          - refId: C
+            relativeTimeRange:
+              from: 300
+              to: 0
+            datasourceUid: __expr__
+            model:
+              type: threshold
+              expression: A
+              conditions:
+                - evaluator:
+                    type: gt
+                    params:
+                      - 5
+        noDataState: OK
+        execErrState: Error
+        for: 1m
+        annotations:
+          summary: Scoring p95 latency above 5 seconds for 1 minute
+          description: >
+            Micro-batch processing time is degraded. Check Spark executor
+            health and available resources.
+        labels:
+          severity: warning
